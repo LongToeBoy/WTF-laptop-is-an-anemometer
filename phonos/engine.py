@@ -215,17 +215,31 @@ class Engine:
             self.log(f"audio status: {status}")
             if self.cal.done:
                 self._begin_timing_event()
+            if self._cal_request is not None and self._cal_request["H"]:
+                # a latency jump inside the window would mix two phase states into H0
+                self._cal_request["H"].clear()
+                self._cal_request["noise"].clear()
+                self._cal_request.pop("sigma", None)
+                self.log("calibration restarted: audio glitch during the window")
         if self.mode != "measure":
             return
         z, idx = self.demod.process(rx, n0)
-        amps = self.tone_amplitudes()
         for r in range(len(z)):
             self._process_sample(z[r], idx[r] / self.fs, feats)
 
     def _begin_timing_event(self):
-        if self.timing_event is None and self.tracker is not None:
+        """Start (or restart) the hold-off before resolving a latency jump.
+        The hold-off must exceed the receiver's settling time so the
+        resolution uses H free of the filter transient; a further glitch
+        restarts it but keeps the pre-glitch phase."""
+        if self.tracker is None:
+            return
+        n = max(int(1.5 * self.out_fs), self.demod.warmup_outputs + int(0.2 * self.out_fs))
+        if self.timing_event is None:
             self.timing_event = {"before": self.tracker.unwrapped.copy(),
-                                 "before_raw": None, "countdown": int(1.5 * self.out_fs)}
+                                 "before_raw": None, "countdown": n}
+        else:
+            self.timing_event["countdown"] = n
 
     def _resolve_timing_event(self, H):
         """After a buffer glitch the DAC->ADC latency may have jumped by an
@@ -284,10 +298,13 @@ class Engine:
         if self.noise_pow is None or warm:
             self.noise_pow = pw.copy()
         else:
-            # clipped EMA: a single transient (buffer glitch, click) cannot
-            # inflate the floor for many windows, while sustained
-            # interference still raises it within ~0.2 s
-            pw_c = np.minimum(pw, 30.0 * self.noise_pow)
+            # clipped EMA: a single transient (buffer glitch, click) adds at
+            # most 30a of the floor, so it cannot hold the interference flag
+            # for many windows.  Sustained interference still raises the
+            # floor; its response time is set by noise_window_s (about 0.4 s
+            # for a strong interferer, a few seconds near the 10x threshold).
+            # The floor guards against a zero latch after digital silence.
+            pw_c = np.minimum(pw, 30.0 * np.maximum(self.noise_pow, 1e-20))
             self.noise_pow = (1 - a) * self.noise_pow + a * pw_c
         # noise at each carrier: nearest probe in frequency, same mic
         pf = np.array(self.probes, float)
@@ -419,6 +436,7 @@ class Engine:
         sig = np.array(cr["sigma"])
         H0 = Hs.mean(axis=0)
         self.cal = Calibration()
+        self.timing_event = None          # any pending event refers to the old reference
         self.cal.H0 = H0
         self.cal.noise0 = self.noise_pow.copy()
         self.cal.n = len(Hs)

@@ -85,7 +85,7 @@ def windows_from_markers(markers, t_end):
         st = ex.Step(m["label"], dur, m.get("instruction", ""), m.get("kind", "quiet"),
                      calibrate=bool(m.get("calibrate")), plan=m.get("plan"),
                      settle_s=m.get("settle_s", 1.5))
-        out.append((m["label"], m.get("kind", "quiet"), t0 + settle, t1, st, t0))
+        out.append((m["label"], m.get("kind", "quiet"), t0 + settle, t1 - ex.end_guard(dur), st, t0))
     return out
 
 

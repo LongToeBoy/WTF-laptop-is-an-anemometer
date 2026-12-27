@@ -223,6 +223,16 @@ def carrier_comparison_protocol(plans, duration_scale=1.0):
 
 
 # ======================================================================
+# The receiver output is time-aligned by its DC group delay, so the smoothed
+# response to the *next* step starts slightly before that step's marker.
+# Excluding the last END_GUARD_S of every window keeps it out of the stats.
+END_GUARD_S = 0.5
+
+
+def end_guard(duration_s):
+    return min(END_GUARD_S, 0.1 * duration_s)
+
+
 def calibration_seconds(step_duration_s):
     """Zero-calibration length for a calibrate step: it must finish inside the
     step (the next step may switch the flow on), leaving ~2 s of margin for
@@ -296,7 +306,8 @@ class ExperimentRunner:
     def _close_step(self, now):
         st = self.step
         settle = min(st.settle_s, 0.4 * st.duration_s)
-        self.windows.append((st.label, st.kind, self.t_step + settle, now, st, self.t_step))
+        self.windows.append((st.label, st.kind, self.t_step + settle,
+                             now - end_guard(now - self.t_step), st, self.t_step))
         if st.ask_reference:
             v = None
             if self.reference_callback is not None:
@@ -460,10 +471,12 @@ def analyze(p: Protocol, h, windows, rate, references=None, data_kind="unknown",
             tstart = _w_start(on[0])
             tend = on[-1][3] + period / 2
             m = (t >= tstart) & (t < tend)
+            # stimulus = recorded flow-step intervals (exact even if irregular)
+            onw = [(w[5], w[5] + w[4].duration_s) for w in on]
             li = {}
             for k in ["u", "u_S", "u_M", "common", "c_X", "lf_rms_mean", "amp_mean"]:
                 if k in h:
-                    li[k] = metrics.lockin(h[k][m], t[m], period, 0.5, tstart)
+                    li[k] = metrics.lockin(h[k][m], t[m], period, 0.5, tstart, on_windows=onw)
             summ["lockin"] = li
             summ["period_s"] = float(period)
             sr = [metrics.step_response(h["u"], t, _w_start(w), pre=min(3.0, period / 2 - 0.1),

@@ -36,7 +36,7 @@ or with `PYTHONPATH` pointing at it.
 python -m phonos selftest          # end-to-end check on synthetic data
 python -m phonos theory            # observability report for the configured geometry
 python -m phonos gui --sim         # GUI on the acoustic simulator
-python -m pytest -q tests          # 29 tests, about 2 minutes
+python -m pytest -q tests          # 32 tests, 2-8 minutes depending on the CPU
 python -m pytest -q -m "not slow" tests
 ```
 

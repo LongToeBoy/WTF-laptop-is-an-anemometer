@@ -1,8 +1,9 @@
 # PHONOS theory
 
-Status of everything in this file: **theory**. The numbers come from the
-configured (unverified) default transducer coordinates. `python -m phonos
-theory` recomputes all of them from your current geometry file.
+Status of everything in this file: **theory**, except where a number is
+explicitly marked as coming from the simulator. Theory numbers come from the
+configured (unverified) default transducer coordinates; `python -m phonos
+theory` recomputes them from your current geometry file.
 
 ## 1. What is physically measured
 
@@ -72,7 +73,7 @@ Consequences:
 3. **X is null** for uniform flow, latency and every channel skew, for any
    geometry. It responds to a uniform sound-speed change only through
    path-length asymmetry (L1 + R2 != L2 + R1), and to non-uniform fields and
-   multipath changes. The simulator confirms the null with the exact
+   multipath changes. Simulation check: the simulator confirms the null with the exact
    travel-time formula: 0.2 ns for 2.2 m/s of y/z flow. With reflections
    present, each echo has its own flow sensitivity and X picks up a
    residue (about 50 ns in the default simulation). An X departure is
@@ -143,7 +144,30 @@ fluctuations along the paths (these dominate real outdoor and indoor
 ultrasonic anemometers at low speed), fan-driven convection from the laptop
 itself, and the actual acoustic path shapes.
 
-## 7. Why the original prototype was not valid
+## 7. Distinguishing disturbances
+
+`experiments.classify_signature` labels each disturbance window from evidence
+that the physics says should differ between mechanisms. The rules are applied in order:
+
+| mechanism | expected signature | rule |
+|---|---|---|
+| acoustic interference | power rises at the silent probe tones, or clipping | interference/clipping flag on >= 20 % of samples |
+| moving reflector, multipath | carrier phases stop following one delay (an echo change is frequency dependent, a delay change is not); X departs from 0 | multicarrier/ambiguity flag >= 20 % |
+| audio glitch | backend status | glitch flag >= 20 % |
+| breath, warm hand or plume (local scalar) | large fitted dT, and S and M disagree because the field covers some paths only | abs(S-M z) >= 3 and abs(dT) > 0.2 K |
+| non-uniform flow | S and M disagree, small dT | abs(S-M z) >= 3 |
+| uniform flow (fan) | significant u with u_S = u_M, X null, no flags | z >= 5 against the quiet steps |
+| uniform scalar change | dT only | abs(dT) > 0.2 K |
+| vibration | structure-borne gain modulation: amplitude and low-frequency rms rise, usually invalid estimates or model mismatch | reported through the flags above and the `lf_rms`/`amp` series |
+
+The labels are heuristics. They name the mechanism that best matches, and do not
+prove it. A narrow jet that crosses only some paths (for example blowing
+through pursed lips) is non-uniform, so it is rejected rather than
+reported as a velocity; this behaviour is intended. In simulation (see
+RESULTS.md) a warm exhale, a narrow cool jet and a warm hand are rejected,
+while a fan is classified "flow-like".
+
+## 8. Why the original prototype was not valid
 
 `legacy/sdp_original.py` (preserved unchanged) had these problems:
 - no phase unwrapping;

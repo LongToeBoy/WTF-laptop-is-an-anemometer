@@ -37,11 +37,13 @@ def noise_summary(u, rate):
     }
 
 
-def lockin(y, t, period, duty=0.5, t0=0.0):
+def lockin(y, t, period, duty=0.5, t0=0.0, on_windows=None):
     """Amplitude of the response of y to an on/off square stimulus.
 
     Regresses y on [1, t, s(t)] where s = 1 during 'on', 0 otherwise (with the
-    same phase as the protocol).  Returns step amplitude, its standard error
+    same phase as the protocol).  If `on_windows` [(t_on, t_off), ...] is
+    given, s is built from the recorded step times instead of a strict
+    period, so irregular protocols (e.g. with recalibrations) are handled.  Returns step amplitude, its standard error
     (Newey-West corrected for autocorrelated samples), and the t-score.
     """
     y = np.asarray(y, float)
@@ -50,7 +52,12 @@ def lockin(y, t, period, duty=0.5, t0=0.0):
     y, t = y[m], t[m]
     if len(y) < 20:
         return {"amplitude": np.nan, "se": np.nan, "z": np.nan}
-    s = (((t - t0) % period) < duty * period).astype(float)
+    if on_windows:
+        s = np.zeros_like(t)
+        for a0, a1 in on_windows:
+            s[(t >= a0) & (t < a1)] = 1.0
+    else:
+        s = (((t - t0) % period) < duty * period).astype(float)
     X = np.column_stack([np.ones_like(t), t - t.mean(), s])
     beta, *_ = np.linalg.lstsq(X, y, rcond=None)
     r = y - X @ beta

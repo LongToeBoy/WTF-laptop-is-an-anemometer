@@ -70,7 +70,7 @@ The order matters: each step tests an assumption the later steps depend on.
 | 4 | interference | 130 s | sound rejection | either flagged invalid or |false u| < 3x baseline std |
 | 5 | multipath | 130 s | moving reflectors | false u flagged (X rise, chi2, multicarrier) or < 3x std |
 | 6 | thermal | 210 s | warm plume and uniform warming | a local warm plume shows a model mismatch or an S/M disagreement, not a valid velocity; uniform warming shows in dT_if_thermal, not u |
-| 7 | periodic | 100 s | detection of a known on/off fan pattern | lock-in z > 5 in **both** u_S and u_M, with the same sign; X not modulated (z < 3) |
+| 7 | periodic | 100 s | detection of a known on/off fan pattern | lock-in z > 5 in **both** u_S and u_M, with the same sign; X modulation below 1 % of the S-contrast modulation (reflections make X respond weakly to flow, so a high z alone is not a failure) |
 | 8 | reversal | 118 s | the sign follows the direction | sign correct in all 6 flow windows; |u_left| and |u_right| consistent with the fan symmetry |
 | 9 | breath | 95 s | discrimination | warm exhale classified "scalar" / mismatch; fan classified "flow-like" |
 | 10 | repeatability | 174 s | spread over recalibrations | repeat std reported; reproducibility across days compared |
