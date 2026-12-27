@@ -33,6 +33,39 @@ def _const(v):
     return lambda t: v
 
 
+class Controlled:
+    """Mutable time function: returns the current value (set by GUI/runner),
+    optionally with a first-order lag to mimic a fan spinning up."""
+
+    def __init__(self, value, tau_s=0.0):
+        self.target = np.array(value, float)
+        self.value = np.array(value, float)
+        self.tau = tau_s
+        self._t = None
+
+    def set(self, value):
+        self.target = np.array(value, float)
+
+    def __call__(self, t):
+        if self.tau > 0 and self._t is not None and t > self._t:
+            a = 1 - np.exp(-(t - self._t) / self.tau)
+            self.value = self.value + a * (self.target - self.value)
+        elif self.tau <= 0:
+            self.value = self.target
+        self._t = t
+        return self.value if self.value.ndim else float(self.value)
+
+
+def controlled_scenario(fan_tau_s=0.3):
+    """Scenario whose uniform flow, temperature and a 'breath' jet are live
+    controls (used by the GUI simulator panel and the experiment runner)."""
+    sc = Scenario(u=Controlled(np.zeros(3), fan_tau_s), dT=Controlled(0.0, 2.0))
+    sc.jets = [Jet(weights=(0.6, 0.3, 0.3, 0.1), u=Controlled(np.zeros(3), 0.2),
+                   dT=Controlled(0.0, 0.5))]
+    sc.reflectors = [MovingReflector(gain=0.0, dL=Controlled(0.0, 0.5))]
+    return sc
+
+
 @dataclass
 class Jet:
     """Localised disturbance: fraction w_i of path i lies inside the jet."""
