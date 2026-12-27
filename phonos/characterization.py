@@ -567,5 +567,34 @@ def save_result(res: CharResult, path):
     import json
     meta = {"bulk_latency_s": res.bulk_latency_s, "arrivals": res.arrivals,
             "superposition": res.superposition, "notes": res.notes,
+            "stability": res.stability, "ir_fs": int(res.ir_fs), "ir_t0_index": int(res.ir_t0_index),
             "recommended": None if res.recommended is None else res.recommended.__dict__}
-    np.savez_compressed(path, meta=json.dumps(meta), **d)
+    np.savez_compressed(path, meta=json.dumps(
+        meta, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)), **d)
+
+
+def load_result(path) -> CharResult:
+    """Inverse of save_result."""
+    import json
+    z = np.load(path, allow_pickle=False)
+    res = CharResult()
+    for k in z.files:
+        if k == "meta" or k.endswith("__im"):
+            continue
+        if k.endswith("__re"):
+            b = k[:-4]
+            setattr(res, b, z[k] + 1j * z[b + "__im"])
+        else:
+            v = z[k]
+            setattr(res, k, v.item() if v.ndim == 0 else v)
+    meta = json.loads(str(z["meta"]))
+    res.bulk_latency_s = meta["bulk_latency_s"]
+    res.arrivals = meta["arrivals"]
+    res.superposition = meta["superposition"]
+    res.notes = meta["notes"]
+    res.stability = meta.get("stability", {})
+    res.ir_fs = meta.get("ir_fs", res.ir_fs)
+    res.ir_t0_index = meta.get("ir_t0_index", res.ir_t0_index)
+    if meta["recommended"] is not None:
+        res.recommended = CarrierPlan(**meta["recommended"])
+    return res

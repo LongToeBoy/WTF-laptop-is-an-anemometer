@@ -74,6 +74,7 @@ class DelayFit:
     sigma_group: float
     n_used: int
     weights: np.ndarray
+    resid_rms_s: float = np.nan   # rms carrier disagreement, as delay (s)
 
 
 def fit_delay(freqs, phi, sigma_phi, valid=None, huber_k=2.0, iters=5):
@@ -123,8 +124,10 @@ def fit_delay(freqs, phi, sigma_phi, valid=None, huber_k=2.0, iters=5):
             pass
     weights = np.zeros(len(f))
     weights[m] = rw
+    resid_s = (yy - a * tau) / (TWO_PI * f[m])
+    rr = float(np.sqrt(np.mean(resid_s ** 2))) if n > 1 else 0.0
     return DelayFit(float(tau), float(np.sqrt(var)), chi2, dof, p, float(tg),
-                    float(p0), float(sg), n, weights)
+                    float(p0), float(sg), n, weights, rr)
 
 
 def repair_ambiguity(freqs, phi, needs_anchor, valid, sigma_phi, max_sigma_cycles=0.15):

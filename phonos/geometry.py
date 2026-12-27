@@ -156,6 +156,13 @@ class Geometry:
 
 def is_estimable(A: np.ndarray, k: int, tol: float = 1e-9) -> bool:
     """Parameter k is estimable iff e_k lies in the row space of A."""
+    A = np.asarray(A, float)
+    # estimability is invariant to column scaling; normalise so the
+    # tolerance does not depend on units (s per m/s vs s per s)
+    norms = np.linalg.norm(A, axis=0)
+    A = A / np.where(norms > 0, norms, 1.0)
+    if norms[k] == 0:
+        return False
     e = np.zeros(A.shape[1])
     e[k] = 1.0
     # project e onto row space

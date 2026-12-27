@@ -18,15 +18,18 @@ def noise_summary(u, rate):
     if len(y) < 10:
         return {}
     taus, ad = allan_deviation(y, rate)
-    i1 = np.argmin(np.abs(taus - 1.0)) if len(taus) else None
+    # Allan deviation exactly at tau = 1 s (needs > 2 s of data; no nearest-tau substitute)
+    t1, a1 = allan_deviation(y, rate, taus=[1.0])
+    nev1 = float(a1[0]) if len(a1) and abs(t1[0] - 1.0) < 0.05 else np.nan
     imin = int(np.argmin(ad)) if len(ad) else None
     t = np.arange(len(y)) / rate
-    slope = np.polyfit(t, y, 1)[0] if len(y) > 2 else np.nan
+    # a drift rate from a short window is dominated by transients: require 10 s
+    slope = np.polyfit(t, y, 1)[0] if len(y) / rate >= 10.0 else np.nan
     return {
         "n": int(len(y)), "duration_s": float(len(y) / rate),
         "mean_mps": float(np.mean(y)), "std_mps": float(np.std(y)),
-        "nev_1s_mps": float(ad[i1]) if i1 is not None else np.nan,
-        "mdv_1s_mps": float(3 * ad[i1]) if i1 is not None else np.nan,
+        "nev_1s_mps": nev1,
+        "mdv_1s_mps": 3 * nev1,
         "allan_min_mps": float(ad[imin]) if imin is not None else np.nan,
         "allan_min_tau_s": float(taus[imin]) if imin is not None else np.nan,
         "drift_mps_per_h": float(slope * 3600),
@@ -152,3 +155,49 @@ def receiver_bandwidth(demod) -> float:
         H = H * np.abs(h3)
     i = np.argmax(H < 1 / np.sqrt(2))
     return float(f[i]) if i > 0 else float(f[-1])
+
+
+def scalar_vector(dtau, t, b_geom, block_s=10.0, min_snr=10.0):
+    """Empirical response of the four path delays to a slow scalar change.
+
+    Uses slow block means of dtau over a window where the air is still and
+    the dominant slow variation is a (roughly uniform) scalar change: room or
+    laptop temperature drift, a slow warming step.  Regresses each path on
+    the common mode SIGMA: beta_i = cov(dtau_i, SIGMA)/var(SIGMA) (mean beta
+    = 1).  The vector is then scaled so that its common mode equals the
+    geometric -L/c^2 dc/dT, i.e. the result is in s per K-equivalent.
+
+    Assumptions (validate them!): the slow variation is dominated by one
+    scalar mode; DAC->ADC latency is constant (a latency drift contributes
+    equally to all paths and biases beta toward 1); no airflow.
+    """
+    dtau = np.asarray(dtau, float)
+    t = np.asarray(t, float)
+    ok = np.all(np.isfinite(dtau), axis=1)
+    dtau, t = dtau[ok], t[ok]
+    if len(t) < 10:
+        return {"ok": False, "reason": "not enough data"}
+    k = np.floor((t - t[0]) / block_s).astype(int)
+    nb = int(k.max()) + 1
+    if nb < 4:
+        return {"ok": False, "reason": f"need >= 4 blocks of {block_s} s"}
+    B = np.array([dtau[k == i].mean(axis=0) for i in range(nb) if np.any(k == i)])
+    N = np.array([dtau[k == i].std(axis=0) / np.sqrt(max((k == i).sum() / 25, 1))
+                  for i in range(nb) if np.any(k == i)])
+    sig = B.mean(axis=1)
+    sig_c = sig - sig.mean()
+    Bc = B - B.mean(axis=0)
+    var = float(sig_c @ sig_c)
+    noise = float(np.mean(N)) * np.sqrt(len(sig))
+    snr = np.sqrt(var) / max(noise, 1e-15)
+    if snr < min_snr:
+        return {"ok": False, "reason": f"scalar variation too small (snr {snr:.1f} < {min_snr})",
+                "snr": float(snr)}
+    beta = Bc.T @ sig_c / var
+    resid = Bc - np.outer(sig_c, beta)
+    r2 = 1 - np.sum(resid ** 2, axis=0) / np.maximum(np.sum(Bc ** 2, axis=0), 1e-30)
+    b_geom = np.asarray(b_geom, float)
+    vec = beta * float(np.mean(b_geom))
+    return {"ok": True, "beta": beta.tolist(), "vector_s_per_K": vec.tolist(),
+            "r2_per_path": r2.tolist(), "snr": float(snr), "n_blocks": int(len(B)),
+            "span_common_s": float(sig.max() - sig.min())}

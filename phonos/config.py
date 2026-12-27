@@ -97,13 +97,25 @@ class ReceiverConfig:
 
 @dataclass
 class EstimatorConfig:
-    model: str = "lateral+common"      # see estimation.py
-    chi2_p_min: float = 1e-3
+    model: str = "lateral+common+soundspeed"   # or "lateral+common"; see estimation.py
+    chi2_p_min: float = 1e-2
     max_sigma_mps: float = 2.0
     use_measured_covariance: bool = True
     kalman: bool = False
     kalman_q_mps2_per_s: float = 1.0   # random-walk spectral density of u
     huber_k: float = 2.0
+    # A path's multicarrier fit is declared inconsistent only if it fails the
+    # chi2 test (p < chi2_p_min) AND the carriers disagree by more than this
+    # rms delay.  At high SNR the chi2 test alone flags model errors (e.g.
+    # the slight dispersion of a multipath mixture under a temperature
+    # change) that are physically negligible.  20 ns ~ 0.03 m/s on S.
+    multicarrier_tol_s: float = 20e-9
+    multicarrier_rel_tol: float = 0.5   # ... plus this fraction of |dtau|
+    # Empirical response of the 4 path delays to a uniform scalar change
+    # (s per K-equivalent), from the 'thermal' or 'drift' protocol analysis.
+    # None -> geometric -(L_i/c^2) dc/dT, which ignores the multipath /
+    # structure-borne mixture of each path and is usually wrong in X.
+    scalar_vector_s_per_K: list | None = None
     temp_c: float = 22.0               # used for c (sensitivity ~ 1/c^2)
     rh: float = 0.4
     # Relative 1-sigma uncertainty of each path's flow sensitivity (multipath,

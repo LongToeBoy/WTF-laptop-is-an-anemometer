@@ -38,7 +38,9 @@ class Estimate:
     u_sigma: float = np.nan
     common: float = np.nan                 # s, unseparable common-mode delay
     common_sigma: float = np.nan
-    dT_if_thermal: float = np.nan          # K, if common mode were purely thermal
+    dT_if_thermal: float = np.nan          # K, if the scalar signal were purely thermal
+    dT_sigma: float = np.nan
+    model: str = ""
     chi2: float = np.nan
     dof: int = 0
     p_value: float = np.nan
@@ -52,8 +54,39 @@ class Estimate:
         return (self.u - 1.96 * self.u_sigma, self.u + 1.96 * self.u_sigma)
 
 
+# Validity reason categories (bit flags stored in the history as "flags")
+REASON_FLAGS = {
+    "warmup": (1, ("receiver warm-up",)),
+    "glitch": (2, ("recent audio glitch", "resolving timing")),
+    "clipping": (4, ("input clipping",)),
+    "interference": (8, ("interference/noise rise",)),
+    "multicarrier": (16, ("multicarrier inconsistency",)),
+    "ambiguity": (32, ("cycle ambiguity",)),
+    "model": (64, ("model mismatch",)),
+    "uncertainty": (128, ("uncertainty too large",)),
+    "paths": (256, ("only ", "too few paths", "singular", "degraded", "not calibrated")),
+}
+
+
+def reason_flags(reasons) -> int:
+    v = 0
+    for r in reasons:
+        for bit, prefixes in REASON_FLAGS.values():
+            if r.startswith(prefixes):
+                v |= bit
+    return v
+
+
 class VelocityEstimator:
     """GLS estimator with explicit diagnostics.
+
+    Model "lateral+common+soundspeed" (default):
+        dtau = a_lat * u + b * dT + 1 * kappa + e
+      b_i = -(L_i/c^2) dc/dT uses the path-length asymmetry (L1+R2 != L2+R1)
+      which makes a UNIFORM sound-speed change visible in the X contrast.
+      It then consumes X; one residual degree of freedom remains (S vs M).
+      dT is "temperature change if the scalar change were purely thermal";
+      humidity/CO2 changes are indistinguishable from it.
 
     Model "lateral+common":  dtau = a_lat * u + 1 * kappa + e,  e ~ N(0, R)
       a_lat_i = -(p_i . e_lat)/c^2 ;  kappa absorbs common latency, mean
@@ -62,8 +95,9 @@ class VelocityEstimator:
     speaker/microphone-baseline disagreement and the X null channel.
     """
 
-    def __init__(self, geom: Geometry, chi2_p_min=1e-3, max_sigma=2.0,
-                 temp_c=22.0, rh=0.4, gain_uncertainty=0.10, gain_S=1.0, gain_M=1.0):
+    def __init__(self, geom: Geometry, chi2_p_min=1e-2, max_sigma=2.0,
+                 temp_c=22.0, rh=0.4, gain_uncertainty=0.10, gain_S=1.0, gain_M=1.0,
+                 model="lateral+common+soundspeed", scalar_vector=None):
         self.geom = geom
         self.chi2_p_min = chi2_p_min
         self.max_sigma = max_sigma
@@ -79,6 +113,26 @@ class VelocityEstimator:
         sens = physics.sound_speed_sensitivities(temp_c, rh)
         self.dc_dT = sens["dc_dT"]
         self.g = {n: float(CONTRASTS[n] @ self.a_lat) for n in CONTRASTS}
+        self.b = -self.L / geom.c ** 2 * self.dc_dT              # s per K
+        self.b_geom = self.b.copy()
+        self.notes = []
+        self.model = model
+        self.scalar_source = "geometric"
+        if scalar_vector is not None:
+            self.b = np.asarray(scalar_vector, float)
+            self.scalar_source = "empirical"
+        if model == "lateral+common+soundspeed" and self.scalar_source == "empirical":
+            pass
+        elif model == "lateral+common+soundspeed":
+            xb = abs(CONTRASTS["X"] @ self.b)
+            if xb < 1e-3 * abs(CONTRASTS["SIGMA"] @ self.b):
+                self.notes.append("path lengths too symmetric for the sound-speed term; "
+                                  "using lateral+common")
+                self.model = "lateral+common"
+        elif model != "lateral+common":
+            raise ValueError(f"unknown estimator model {model!r}")
+        cols = [self.a_lat] + ([self.b] if self.model.endswith("soundspeed") else []) + [np.ones(4)]
+        self.A = np.column_stack(cols)
 
     def estimate(self, t, dtau, R, path_valid, extra_reasons=()):
         dtau = np.asarray(dtau, float)
@@ -97,7 +151,7 @@ class VelocityEstimator:
             else:
                 contrasts[n] = (np.nan, np.nan)
         est = Estimate(t=t, dtau=dtau, dtau_sigma=sig, contrasts=contrasts,
-                       n_paths=int(pv.sum()))
+                       n_paths=int(pv.sum()), model=self.model)
         if pv.sum() < 3:
             reasons.append(f"only {pv.sum()} usable paths (need >= 3)")
             est.reasons = reasons
@@ -119,7 +173,11 @@ class VelocityEstimator:
             est.x_z = float(vx / sx) if sx > 0 else np.nan
         # GLS
         idx = np.where(pv)[0]
-        A = np.column_stack([self.a_lat[idx], np.ones(len(idx))])
+        A = self.A[idx]
+        if len(idx) < A.shape[1]:
+            reasons.append("too few paths for the model")
+            est.reasons = reasons
+            return est
         Rs = R[np.ix_(idx, idx)]
         try:
             Ri = np.linalg.inv(Rs)
@@ -131,15 +189,20 @@ class VelocityEstimator:
         C = np.linalg.inv(F)
         th = C @ A.T @ Ri @ dtau[idx]
         r = dtau[idx] - A @ th
-        est.u, est.common = float(th[0]), float(th[1])
+        est.u, est.common = float(th[0]), float(th[-1])
         est.u_sigma = float(np.sqrt(C[0, 0]))
-        est.common_sigma = float(np.sqrt(C[1, 1]))
+        est.common_sigma = float(np.sqrt(C[-1, -1]))
         est.chi2 = float(r @ Ri @ r)
-        est.dof = len(idx) - 2
+        est.dof = len(idx) - A.shape[1]
         est.p_value = float(stats.chi2.sf(est.chi2, est.dof)) if est.dof > 0 else np.nan
-        Lbar = float(np.mean(self.L[idx]))
-        c = self.geom.c
-        est.dT_if_thermal = float(-est.common * c**2 / Lbar / self.dc_dT)
+        if A.shape[1] == 3:
+            est.dT_if_thermal = float(th[1])
+            est.dT_sigma = float(np.sqrt(C[1, 1]))
+        else:
+            Lbar = float(np.mean(self.L[idx]))
+            c = self.geom.c
+            est.dT_if_thermal = float(-est.common * c**2 / Lbar / self.dc_dT)
+            est.dT_sigma = float(est.common_sigma * c**2 / Lbar / abs(self.dc_dT))
         if est.dof > 0 and est.p_value < self.chi2_p_min:
             reasons.append(f"model mismatch (chi2={est.chi2:.1f}, p={est.p_value:.1e}): "
                            "non-uniform flow/temperature, multipath change or skew drift")
@@ -156,9 +219,13 @@ class KalmanSmoother:
     the output rate; q sets the trade-off between noise and response time.
     Innovation chi2 gating rejects outliers (measurement not used)."""
 
-    def __init__(self, a_lat, q_u=1.0, q_k=1e-10, gate_p=1e-4):
-        self.a_lat = np.asarray(a_lat, float)
-        self.q = np.array([q_u, q_k])
+    def __init__(self, A, q_u=1.0, q_k=1e-10, q_T=1e-3, gate_p=1e-4):
+        A = np.asarray(A, float)
+        self.A = A[:, None] if A.ndim == 1 else A
+        if self.A.shape[1] == 1:                       # legacy: a_lat only
+            self.A = np.column_stack([self.A[:, 0], np.ones(len(self.A))])
+        k = self.A.shape[1]
+        self.q = np.array([q_u] + ([q_T] if k == 3 else []) + [q_k])
         self.x = None
         self.P = None
         self.gate = stats.chi2.isf(gate_p, 4)
@@ -168,7 +235,7 @@ class KalmanSmoother:
         self.x = None
 
     def update(self, dtau, R, dt):
-        A = np.column_stack([self.a_lat, np.ones(4)])
+        A = self.A
         if self.x is None:
             Ri = np.linalg.inv(R)
             C = np.linalg.inv(A.T @ Ri @ A)
@@ -185,7 +252,7 @@ class KalmanSmoother:
             return self.x.copy(), self.P.copy(), False
         K = P @ A.T @ Si
         self.x = self.x + K @ v
-        self.P = (np.eye(2) - K @ A) @ P
+        self.P = (np.eye(A.shape[1]) - K @ A) @ P
         return self.x.copy(), self.P.copy(), True
 
 

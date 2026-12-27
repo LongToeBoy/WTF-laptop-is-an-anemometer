@@ -16,7 +16,7 @@ import numpy as np
 
 from .config import AppConfig
 from .dsp import CoherentDemodulator, BlockFeatures, wrap
-from .estimation import VelocityEstimator, KalmanSmoother
+from .estimation import VelocityEstimator, KalmanSmoother, reason_flags
 from .history import History
 from .phase import PhaseTracker, fit_delay, repair_ambiguity, apply_repair
 from .signals import MultiTone
@@ -40,6 +40,14 @@ class BlockQueue:
             return self.q.popleft()
         except IndexError:
             return None
+
+
+def _grid_hz(f):
+    """Largest common frequency grid (Hz) of integer-valued carriers, or 0."""
+    fi = np.round(np.asarray(f, float).ravel()).astype(np.int64)
+    if not np.allclose(fi, np.asarray(f, float).ravel()):
+        return 0
+    return int(np.gcd.reduce(fi))
 
 
 class Calibration:
@@ -77,7 +85,7 @@ class Engine:
         self.raw_consumers = []         # callables(n0, rx, tx, status) in worker thread
         self.history = History(capacity=50 * 3600)
         self.events = []                # (t, text)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()     # guards pipeline state vs. reconfiguration
         self.latest_block = None
         self.mode = "measure"
         self._cal_request = None
@@ -88,6 +96,10 @@ class Engine:
 
     # ------------------------------------------------------------------ setup
     def set_carriers(self, plan):
+        with self.lock:
+            self._set_carriers(plan)
+
+    def _set_carriers(self, plan):
         warnings = plan.validate(self.fs)
         for w in warnings:
             self.log(f"carrier plan warning: {w}")
@@ -120,7 +132,9 @@ class Engine:
         self.n_out = 0
         self.last_status_t = -1e9
         self.timing_event = None
-        self.history.clear() if hasattr(self, "history") else None
+        self.latency_jump_samples = 0
+        # history is kept across carrier changes (recordings/protocols span them)
+        self.log(f"carriers: L {self.left} R {self.right} probes {self.probes}")
         if hasattr(self, "backend") and self.backend is not None and self.mode == "measure":
             self.backend.set_source(self.source)
 
@@ -130,12 +144,16 @@ class Engine:
         self.cfg.geometry.c = physics.speed_of_sound_cramer(ec.temp_c, ec.rh)
         self.estimator = VelocityEstimator(self.cfg.geometry, ec.chi2_p_min, ec.max_sigma_mps,
                                            ec.temp_c, ec.rh, ec.gain_uncertainty,
-                                           ec.gain_S, ec.gain_M)
-        self.kalman = KalmanSmoother(self.estimator.a_lat, ec.kalman_q_mps2_per_s)
+                                           ec.gain_S, ec.gain_M, ec.model,
+                                           ec.scalar_vector_s_per_K)
+        for n in self.estimator.notes:
+            self.log("estimator: " + n)
+        self.kalman = KalmanSmoother(self.estimator.A, ec.kalman_q_mps2_per_s)
 
     def set_geometry(self, geom):
-        self.cfg.geometry = geom
-        self._build_estimator()
+        with self.lock:
+            self.cfg.geometry = geom
+            self._build_estimator()
         self.log("geometry updated (calibration kept: geometry does not affect phases)")
 
     def tone_amplitudes(self):
@@ -172,7 +190,8 @@ class Engine:
             item = self.queue.pop()
             if item is None:
                 break
-            self._process_block(*item)
+            with self.lock:
+                self._process_block(*item)
             did = True
         return did
 
@@ -212,8 +231,14 @@ class Engine:
         """After a buffer glitch the DAC->ADC latency may have jumped by an
         integer number of samples s.  Find the s that best explains the phase
         jumps across *all* carriers and paths, then restore unwrapped phase
-        continuity.  The jump itself is a real latency change and remains in
-        the (unobservable) common mode."""
+        continuity.
+
+        The jump is removed from the tracked phase by rotating the
+        calibration reference H0 (it is a converter artefact, not an
+        acoustic change) and accumulated in `latency_jump_samples`.  With
+        carriers on a common grid of g Hz the shift is only determined
+        modulo fs/g samples; the smallest |s| is reported.  That ambiguity
+        is harmless for flow because every carrier sees the same phase."""
         ev = self.timing_event
         before = ev["before"]
         raw = np.angle(H * np.conj(self.cal.H0))
@@ -223,16 +248,25 @@ class Engine:
         # cost over integer sample shifts
         pred = -2 * np.pi * f[None] * s_range[:, None, None] / self.fs
         cost = np.sum(wrap(dphi[None] - pred) ** 2, axis=(1, 2))
-        s = int(s_range[np.argmin(cost)])
-        resid = np.sqrt(np.min(cost) / f.size)
+        cmin = float(np.min(cost))
+        tol = cmin + 0.05 * f.size + 1e-9          # equivalent within noise
+        cand = s_range[cost <= tol]
+        s = int(cand[np.argmin(np.abs(cand))])
+        resid = np.sqrt(cmin / f.size)
         if resid < 0.3:
-            total = -2 * np.pi * f * s / self.fs + wrap(dphi + 2 * np.pi * f * s / self.fs)
-            self.tracker.unwrapped = before + total
-            self.tracker.prev = raw
+            rot = np.exp(-2j * np.pi * f * s / self.fs)
+            H0 = self.cal.H0 * rot
+            self.cal.H0 = H0
+            self.tracker.H0 = H0
+            self.tracker.unwrapped = before + wrap(dphi + 2 * np.pi * f * s / self.fs)
+            self.tracker.prev = np.angle(H * np.conj(H0))
             self.tracker.needs_anchor[:] = False
             self.tracker.gap[:] = 0
-            self.log(f"timing discontinuity resolved: {s} samples ({s / self.fs * 1e3:.3f} ms), "
-                     f"rms residual {resid:.3f} rad")
+            self.latency_jump_samples += s
+            g = _grid_hz(f)
+            amb = f" (ambiguous modulo {self.fs / g:.0f} samples)" if g and len(cand) > 1 else ""
+            self.log(f"timing discontinuity resolved: {s} samples ({s / self.fs * 1e3:.3f} ms)"
+                     f"{amb}, rms residual {resid:.3f} rad")
         else:
             self.log(f"timing discontinuity NOT resolved (residual {resid:.2f} rad); recalibrate")
             self.tracker.needs_anchor[:] = True
@@ -250,7 +284,11 @@ class Engine:
         if self.noise_pow is None or warm:
             self.noise_pow = pw.copy()
         else:
-            self.noise_pow = (1 - a) * self.noise_pow + a * pw
+            # clipped EMA: a single transient (buffer glitch, click) cannot
+            # inflate the floor for many windows, while sustained
+            # interference still raises it within ~0.2 s
+            pw_c = np.minimum(pw, 30.0 * self.noise_pow)
+            self.noise_pow = (1 - a) * self.noise_pow + a * pw_c
         # noise at each carrier: nearest probe in frequency, same mic
         pf = np.array(self.probes, float)
         near = np.abs(self.path_freqs[:, :, None] - pf[None, None, :]).argmin(axis=2)
@@ -313,6 +351,7 @@ class Engine:
         tg = np.full(4, np.nan)
         phi0 = np.full(4, np.nan)
         pv = np.zeros(4, bool)
+        rres = np.full(4, np.nan)
         eps = self.cfg.estimator.gain_uncertainty
         sig_fit = np.sqrt(sigma_phi ** 2 + (eps * np.where(np.isfinite(phi), phi, 0.0)) ** 2)
         for i in range(4):
@@ -322,9 +361,13 @@ class Engine:
                 continue
             dtau[i], dsig[i], pchi[i], tg[i], phi0[i] = fit.tau, fit.sigma, fit.p_value, \
                 fit.tau_group, fit.phi0
+            rres[i] = fit.resid_rms_s
             pv[i] = True
-        if np.any(pchi[pv] < self.cfg.estimator.chi2_p_min):
-            bad = [i for i in range(4) if pv[i] and pchi[i] < self.cfg.estimator.chi2_p_min]
+        tol = self.cfg.estimator.multicarrier_tol_s
+        rel = self.cfg.estimator.multicarrier_rel_tol
+        bad = [i for i in range(4) if pv[i] and pchi[i] < self.cfg.estimator.chi2_p_min
+               and rres[i] > tol + rel * abs(dtau[i])]
+        if bad:
             reasons.append("multicarrier inconsistency on path(s) "
                            + ",".join(str(b) for b in bad) + " (interference/multipath change)")
         if np.any(self.tracker.needs_anchor):
@@ -332,13 +375,14 @@ class Engine:
         R = self._covariance(dsig)
         est = self.estimator.estimate(t, dtau, R, pv, reasons)
         rec.update({"phi": phi, "amp_ratio": amp_ratio, "valid_ch": valid, "dtau": dtau,
-                    "dtau_sigma": dsig, "fit_p": pchi, "tau_group": tg, "phi0": phi0,
+                    "dtau_sigma": dsig, "fit_p": pchi, "fit_resid_s": rres, "tau_group": tg, "phi0": phi0,
                     "u_S": est.u_S, "u_S_sigma": est.u_S_sigma, "u_M": est.u_M,
                     "u_M_sigma": est.u_M_sigma, "u": est.u, "u_sigma": est.u_sigma,
                     "common": est.common, "common_sigma": est.common_sigma,
-                    "dT_if_thermal": est.dT_if_thermal, "chi2": est.chi2,
+                    "dT_if_thermal": est.dT_if_thermal, "dT_sigma": est.dT_sigma,
+                    "chi2": est.chi2,
                     "p_value": est.p_value, "sm_z": est.sm_z, "x_z": est.x_z,
-                    "valid": est.valid,
+                    "valid": est.valid, "flags": reason_flags(est.reasons),
                     "c_SIGMA": est.contrasts["SIGMA"][0], "c_S": est.contrasts["S"][0],
                     "c_M": est.contrasts["M"][0], "c_X": est.contrasts["X"][0]})
         if self.cfg.estimator.kalman and pv.all():
@@ -351,11 +395,11 @@ class Engine:
         nan4 = np.full(4, np.nan)
         return {"phi": np.full((4, self.K), np.nan), "amp_ratio": np.full((4, self.K), np.nan),
                 "valid_ch": np.zeros((4, self.K), bool), "dtau": nan4, "dtau_sigma": nan4,
-                "fit_p": nan4, "tau_group": nan4, "phi0": nan4,
+                "fit_p": nan4, "fit_resid_s": nan4, "tau_group": nan4, "phi0": nan4,
                 "u_S": np.nan, "u_S_sigma": np.nan, "u_M": np.nan, "u_M_sigma": np.nan,
                 "u": np.nan, "u_sigma": np.nan, "common": np.nan, "common_sigma": np.nan,
-                "dT_if_thermal": np.nan, "chi2": np.nan, "p_value": np.nan, "sm_z": np.nan,
-                "x_z": np.nan, "valid": False, "c_SIGMA": np.nan, "c_S": np.nan,
+                "dT_if_thermal": np.nan, "dT_sigma": np.nan, "chi2": np.nan, "p_value": np.nan, "sm_z": np.nan,
+                "x_z": np.nan, "valid": False, "flags": 256, "c_SIGMA": np.nan, "c_S": np.nan,
                 "c_M": np.nan, "c_X": np.nan}
 
     def _covariance(self, dsig):
@@ -411,6 +455,14 @@ class Engine:
                  + ", ".join(f"{x:.3g}" for x in amp.mean(axis=1)))
 
     # ---------------------------------------------------------- utilities
+    def set_estimator_config(self, ec):
+        """Change estimator settings live (calibration is kept)."""
+        with self.lock:
+            self.cfg.estimator = ec
+            self._build_estimator()
+            self.log(f"estimator: model={self.estimator.model}, kalman={ec.kalman}, "
+                     f"gain_S={ec.gain_S}, gain_M={ec.gain_M}")
+
     def set_level(self, level):
         self.source.set_level(level)
 

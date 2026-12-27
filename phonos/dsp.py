@@ -118,7 +118,8 @@ class CoherentDemodulator:
         self.taps = (len(h1), len(h2))
         # outputs before this count contain start-up (zero-history) transients
         j1 = int(np.ceil((len(h1) - 1) / d1))
-        settle_post = int(np.ceil(1.5 * self.out_fs / post_hz)) if post_hz else 0
+        # 4th-order IIR: ~3/f_c to settle within 1e-3 of the final value
+        settle_post = int(np.ceil(3.0 * self.out_fs / post_hz)) if post_hz else 0
         self.warmup_outputs = int(np.ceil((j1 + len(h2) - 1) / d2)) + settle_post
 
     def process(self, x, n0):
