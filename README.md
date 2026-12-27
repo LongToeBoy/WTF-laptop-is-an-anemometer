@@ -1,4 +1,6 @@
-# PHONOS: software-defined acoustic anemometry laboratory
+# PHONOS: software-defined phononics
+
+*Repository: "WTF laptop is an anemometer". PHONOS is a software-defined acoustic anemometry laboratory.*
 
 PHONOS tests whether a laptop's own stereo speakers and two-microphone array
 (target: HP EliteBook 6 G1i, WASAPI, 48 kS/s) can measure airflow from the
